@@ -575,7 +575,7 @@
           <input class="input" id="browseSearch" style="flex:1;min-width:220px;" placeholder="Anki search: deck:Cardio tag:leech is:due is:suspended flag:1 prop:lapses>=2 ..." />
           <button class="btn btn-sm" id="browseClearBtn">Clear</button>
           <button class="btn btn-sm btn-pri" id="importFileBtn">📥 Import .apkg / CSV / JSON</button>
-          <input type="file" id="importAnyInput" accept=".apkg,.json,.csv,.tsv,.txt" class="hidden" />
+          <input type="file" id="importAnyInput" class="hidden" />
           <button class="btn btn-sm" id="exportAnkiCsvBtn">📤 Export Anki CSV</button>
           <button class="btn btn-sm" id="exportJsonBtn">📦 Backup JSON</button>
         </div>
@@ -1331,11 +1331,18 @@
         await requestDurableStorage();
         const zip = await window.JSZip.loadAsync(file);
 
+        const maybeDecompressZstd = (bytes) => {
+          if (bytes && bytes.length >= 4 && bytes[0] === 0x28 && bytes[1] === 0xB5 && bytes[2] === 0x2F && bytes[3] === 0xFD) {
+            if (window.fzstd) return window.fzstd.decompress(bytes);
+          }
+          return bytes;
+        };
+
         // 1. Extract & store EVERY media file into IndexedDB in small batches (keeps iPad Safari RAM low, never drops any image)
         let mediaMap = {};
         const mediaEntry = zip.file("media");
         if (mediaEntry) {
-          const mediaRaw = await mediaEntry.async("uint8array");
+          const mediaRaw = maybeDecompressZstd(await mediaEntry.async("uint8array"));
           mediaMap = parseApkgMediaMap(mediaRaw);
         }
 
@@ -1349,15 +1356,15 @@
             const origName = mediaMap[key];
             const zf = zip.file(key);
             if (!zf || !origName) continue;
-            const bytes = await zf.async("uint8array");
+            const rawBytes = await zf.async("uint8array");
+            const bytes = maybeDecompressZstd(rawBytes);
             const blob = new Blob([bytes], { type: guessMediaMime(origName) });
             batch.push({ name: origName, blob });
           }
           await idbPutMediaBatch(batch);
           savedMediaCount += batch.length;
-          if (i % 100 === 0) {
-            setProg(`🖼 Saving images & media to iPad Vault: ${savedMediaCount} / ${mediaKeys.length}...`);
-          }
+          setProg(`🖼 Saving images & media to iPad Vault: ${savedMediaCount} / ${mediaKeys.length}...`);
+          await new Promise((r) => setTimeout(r, 0));
         }
 
         // 2. Locate SQLite collection database (collection.anki21b zstd, collection.anki21, or collection.anki2)
@@ -3300,11 +3307,13 @@
 
       const filtered = state.cards.filter((c) => cardMatchesQuery(c, q));
       const tbody = $("browseTableBody");
+      const maxShow = window.__browseLimit || 250;
+      const visible = filtered.slice(0, maxShow);
 
       if (!filtered.length) {
         tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:30px;color:var(--muted);">No matching cards found.</td></tr>`;
       } else {
-        tbody.innerHTML = filtered.map((c) => `
+        tbody.innerHTML = visible.map((c) => `
           <tr class="${c.suspended ? "suspended" : ""}">
             <td><input type="checkbox" class="br-chk" data-id="${esc(c.id)}" ${browseSelectedIds.has(c.id) ? "checked" : ""} /></td>
             <td>
@@ -3321,7 +3330,7 @@
               <button class="btn btn-sm" data-br-due="${esc(c.id)}" title="Set Due Date">⏱</button>
             </td>
           </tr>
-        `).join("");
+        `).join("") + (filtered.length > visible.length ? `<tr><td colspan="8" style="text-align:center;padding:12px;"><button class="btn btn-sm" id="browseLoadMoreBtn">Show more (${visible.length} of ${filtered.length})</button></td></tr>` : "");
 
         tbody.querySelectorAll(".br-chk").forEach((chk) => {
           chk.addEventListener("change", () => {
@@ -3339,6 +3348,10 @@
         tbody.querySelectorAll("[data-br-due]").forEach((b) => {
           b.addEventListener("click", () => openDueModal([b.dataset.brDue]));
         });
+        const moreBtn = $("browseLoadMoreBtn");
+        if (moreBtn) {
+          moreBtn.addEventListener("click", () => { window.__browseLimit = (window.__browseLimit || 250) + 250; renderBrowse(); });
+        }
       }
       updateBulkBar();
     }
@@ -3693,7 +3706,8 @@
     }
 
     function handleImportFile(file) {
-      if (file.name.toLowerCase().endsWith(".apkg")) {
+      const lname = (file.name || "").toLowerCase();
+      if (lname.endsWith(".apkg") || lname.endsWith(".colpkg") || lname.endsWith(".zip")) {
         importApkgFile(file);
         return;
       }
